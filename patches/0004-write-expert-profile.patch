@@ -1,0 +1,47 @@
+diff --git a/src/qwen4.cpp b/src/qwen4.cpp
+index b18c1b8..d3efeb0 100644
+--- a/src/qwen4.cpp
++++ b/src/qwen4.cpp
+@@ -1776,6 +1776,15 @@ void Model::qwen4_expert_cache_tick(bool beside, bool countOnly) {
+     return;
+   const auto &c = ck_.config();
+   const uint32_t X = c.experts, E = c.topK;
++  // ENGINE_PROFILE_OUT=<file>: write the experts' use counts there every 256
++  // steps, in the form --expert-profile reads ("layer expert count").
++  static const char *profileOut = [] {
++    const char *e = std::getenv("ENGINE_PROFILE_OUT");
++    return e && e[0] ? e : nullptr;
++  }();
++  static std::vector<uint64_t> profileUses;
++  if (profileOut && profileUses.size() != expertHeat_.size())
++    profileUses.assign(expertHeat_.size(), 0);
+   const uint32_t *log = static_cast<const uint32_t *>(expertLog_.map);
+   std::vector<uint32_t> wanted; // units picked while in host memory
+   uint32_t tokens = 0;
+@@ -1792,6 +1801,8 @@ void Model::qwen4_expert_cache_tick(bool beside, bool countOnly) {
+     auto use = [&](uint32_t e, uint32_t times) {
+       const size_t u = size_t(l) * X + e;
+       expertHeat_[u] += expertHeatInc_ * times;
++      if (profileOut && kind == 1) // what writing picks (reading brings its experts layer by layer)
++        profileUses[u] += times;
+       const bool served = expert_served(expertUnit_[u]);
+       (served ? expertHits_ : expertMisses_) += times;
+       if (!served && !(filling && expertUnit_[u].guest >= 0)) // (else: on its way in)
+@@ -1848,6 +1859,17 @@ void Model::qwen4_expert_cache_tick(bool beside, bool countOnly) {
+     ++expertTicks_;
+   if (mainLayers && (expertTicks_ & 15u) == 0)
+     qwen4_guests_check("tick");
++  if (profileOut && mainLayers && (expertTicks_ & 255u) == 0) {
++    const std::string tmp = std::string(profileOut) + ".tmp";
++    {
++      std::ofstream out(tmp);
++      for (size_t u = 0; u < profileUses.size(); ++u)
++        if (profileUses[u])
++          out << u / X << ' ' << u % X << ' ' << profileUses[u] << '\n';
++    }
++    std::error_code err;
++    std::filesystem::rename(tmp, profileOut, err);
++  }
+   // Older uses fade: half as heavy after ENGINE_EXPERT_HALFLIFE tokens. 300 by
+   // default: on the same six prompts through the server, 1,000 wrote 30.4 and
+   // 29.8 tok/s (1K and 6K medians), 300 wrote 33.2 and 31.0, 3,000 28.9 and 27.8.

@@ -1,0 +1,29 @@
+diff --git a/src/exl3_loader.cpp b/src/exl3_loader.cpp
+index a95b447..4f2a9ad 100644
+--- a/src/exl3_loader.cpp
++++ b/src/exl3_loader.cpp
+@@ -993,6 +993,24 @@ void Checkpoint::load_exl3_dir(const std::filesystem::path &dir) {
+     mtpProposal_.clear();
+     mtpProposal_.reserve(std::min<uint32_t>(131072u, k.vocab));
+     if (71093u < k.vocab) mtpProposal_.push_back(71093u);
++    // ENGINE_MTP_LIST=<file>: token ids to put first, one a line. The low ids are
++    // nearly all English; whole Vietnamese words sit near 170000 and could never
++    // be drafted. An id twice in the list is skipped by the caller.
++    // Unset: build/mtp-list.txt if it is there. ENGINE_MTP_LIST=0: none.
++    const char *lfEnv = std::getenv("ENGINE_MTP_LIST");
++    const char *lf = lfEnv && lfEnv[0] ? lfEnv : "build/mtp-list.txt";
++    if (!(lf[0] == '0' && !lf[1])) {
++      if (std::FILE *f = std::fopen(lf, "r")) {
++        unsigned id = 0;
++        std::size_t n = 0;
++        while (std::fscanf(f, "%u", &id) == 1)
++          if (id < k.vocab) mtpProposal_.push_back(id), ++n;
++        std::fclose(f);
++        std::fprintf(stderr, "mtp list: %zu token ids first, from %s\n", n, lf);
++      } else if (lfEnv && lfEnv[0]) {
++        std::fprintf(stderr, "mtp list: cannot open %s\n", lf);
++      }
++    }
+     for (uint32_t i = 0; i < std::min<uint32_t>(131072u, k.vocab); ++i)
+       if (i != 71093u) mtpProposal_.push_back(i);
+   }

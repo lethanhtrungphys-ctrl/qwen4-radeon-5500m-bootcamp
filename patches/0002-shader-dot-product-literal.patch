@@ -1,0 +1,55 @@
+diff --git a/src/shaders/common.glsl b/src/shaders/common.glsl
+index ac6962c..a5c4478 100644
+--- a/src/shaders/common.glsl
++++ b/src/shaders/common.glsl
+@@ -16,6 +16,9 @@
+ // twice the speed on a Radeon Pro 5500M). The sums are the same unless an
+ // accumulator passes 2^31, which no caller's sizes allow (127 * 127 * K).
+ // The engine sets constant 31 on every pipeline (ENGINE_DOT_ACCSAT).
++// AMD's Boot Camp 21.30 compiler takes a dot product with the literal 0x01010101
++// for one with 1: only the low byte is summed. A value it cannot fold is right.
++#define BYTE_ONES (0x01010101u | (gl_NumWorkGroups.z >> 31u))
+ layout(constant_id = 31) const uint DOT_ACCSAT = 0;
+ int dpa(int acc, int a, int b) {
+   if (DOT_ACCSAT != 0u) return dotPacked4x8AccSatEXT(a, b, acc);
+diff --git a/src/shaders/exl3_colsum.comp b/src/shaders/exl3_colsum.comp
+index bca48b7..cfc6aba 100644
+--- a/src/shaders/exl3_colsum.comp
++++ b/src/shaders/exl3_colsum.comp
+@@ -34,7 +34,7 @@ void main() {
+     wHi = (lane + 31u) & 31u;
+     wLo = lane;
+   }
+-  const uint ONES = 0x01010101u;
++  const uint ONES = BYTE_ONES;
+   uvec2 acc[8];
+   [[unroll]] for (uint ni = 0u; ni < 8u; ++ni) acc[ni] = uvec2(0);
+   for (uint kt = sg; kt < KT; kt += 4u) {
+diff --git a/src/shaders/exl3_common.glsl b/src/shaders/exl3_common.glsl
+index e8a2991..2d2e9ff 100644
+--- a/src/shaders/exl3_common.glsl
++++ b/src/shaders/exl3_common.glsl
+@@ -47,12 +47,12 @@ uint mul1_hash_at(uint t, uint at) {
+ 
+ // decode_mul1_u8_byte((t >> at) & 0xFFFF), see mul1_hash_at and below.
+ uint decode_mul1_u8_at(uint t, uint at) {
+-  return (dotPacked4x8EXT(mul1_hash_at(t, at), 0x01010101u) + 3u) >> 2u;
++  return (dotPacked4x8EXT(mul1_hash_at(t, at), BYTE_ONES) + 3u) >> 2u;
+ }
+ 
+ uint decode_mul1_i8_byte(uint w) {
+   uint p = mul1_hash(w);
+-  int s = int(dotPacked4x8EXT(p, 0x01010101u)) - 509;
++  int s = int(dotPacked4x8EXT(p, BYTE_ONES)) - 509;
+   return uint(s >> 2) & 0xFFu;
+ }
+ 
+@@ -60,7 +60,7 @@ uint decode_mul1_i8_byte(uint w) {
+ // Folds +3u into v_dot4_u32_u8 and eliminates per-byte -509 and & 0xFFu masks!
+ uint decode_mul1_u8_byte(uint w) {
+   uint p = mul1_hash(w);
+-  return (dotPacked4x8EXT(p, 0x01010101u) + 3u) >> 2u;
++  return (dotPacked4x8EXT(p, BYTE_ONES) + 3u) >> 2u;
+ }
+ 
+ // Pack 4 EXL3 mul1 weights into 1 signed-INT8-quad word (identical 8-bit codebook to exl3_gemm.comp!).

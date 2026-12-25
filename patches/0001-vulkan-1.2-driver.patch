@@ -1,0 +1,226 @@
+diff --git a/src/vk.cpp b/src/vk.cpp
+index 446e105..a1d81fa 100644
+--- a/src/vk.cpp
++++ b/src/vk.cpp
+@@ -66,6 +66,13 @@ Gpu::Gpu(bool verbose) {
+   if (wantDev && wantDev[0] && !foundDev)
+     throw Error(std::string("no Vulkan device named like ENGINE_GPU_DEVICE=") + wantDev);
+ 
++  // Drivers that stop at Vulkan 1.2 (AMD's Boot Camp 21.30): the 1.3 features
++  // this engine uses come from their KHR/EXT extensions, the shaders from spv12.
++  {
++    VkPhysicalDeviceProperties p12;
++    vkGetPhysicalDeviceProperties(phys_, &p12);
++    legacy12_ = p12.apiVersion < VK_API_VERSION_1_3 || std::getenv("ENGINE_FORCE_VK12");
++  }
+   VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+   VkPhysicalDeviceShaderIntegerDotProductProperties dotp{
+       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_PROPERTIES, &drv};
+@@ -77,6 +84,8 @@ Gpu::Gpu(bool verbose) {
+     info_.maxBufferBytes = m4.maxBufferSize;
+   if (m3.maxMemoryAllocationSize)
+     info_.maxBufferBytes = std::min<uint64_t>(info_.maxBufferBytes, m3.maxMemoryAllocationSize);
++  if (legacy12_) // a larger buffer hangs AMD's Windows drivers
++    info_.maxBufferBytes = std::min<uint64_t>(info_.maxBufferBytes, 2ull << 30);
+   info_.name = props.properties.deviceName;
+   info_.discrete = props.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+   info_.amdProprietary = drv.driverID == VK_DRIVER_ID_AMD_PROPRIETARY;
+@@ -97,6 +106,19 @@ Gpu::Gpu(bool verbose) {
+   std::vector<VkExtensionProperties> exts(ne);
+   vkEnumerateDeviceExtensionProperties(phys_, nullptr, &ne, exts.data());
+   std::vector<const char *> want;
++  if (legacy12_) {
++    if (!has_ext(exts, VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME))
++      throw Error("Vulkan 1.2 driver without VK_EXT_subgroup_size_control");
++    want.push_back(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
++    sync2Ext_ = has_ext(exts, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME) && !std::getenv("ENGINE_NO_SYNC2");
++    if (sync2Ext_)
++      want.push_back(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
++    dotExt_ = has_ext(exts, VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME) && !std::getenv("ENGINE_NO_DOT_EXT");
++    if (dotExt_)
++      want.push_back(VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME);
++    std::fprintf(stderr, "vulkan 1.2 driver: synchronization2 %s, integer dot product %s\n",
++                 sync2Ext_ ? "yes" : "no (plain barriers)", dotExt_ ? "yes" : "no (spelled out)");
++  }
+   // ENGINE_NO_WMMA=1 forces the RDNA2 (no cooperative matrix) code path on
+   // hardware that does expose it, so RDNA3/780M maintainers can exercise the
+   // fallbacks without a 680M.
+@@ -213,7 +235,21 @@ Gpu::Gpu(bool verbose) {
+   f13.computeFullSubgroups = VK_TRUE;
+   f13.shaderIntegerDotProduct = VK_TRUE;
+   f13.maintenance4 = VK_TRUE;
+-  VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
++  VkPhysicalDeviceSynchronization2Features fsync{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES, tail};
++  fsync.synchronization2 = VK_TRUE;
++  VkPhysicalDeviceSubgroupSizeControlFeatures fsub{
++      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES, &fsync};
++  fsub.subgroupSizeControl = VK_TRUE;
++  fsub.computeFullSubgroups = VK_TRUE;
++  VkPhysicalDeviceShaderIntegerDotProductFeatures fdot{
++      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES, &fsub};
++  fdot.shaderIntegerDotProduct = VK_TRUE;
++  if (!sync2Ext_)
++    fsub.pNext = tail;
++  if (!dotExt_)
++    fdot.shaderIntegerDotProduct = VK_FALSE;
++  VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
++                                       legacy12_ ? (dotExt_ ? static_cast<void *>(&fdot) : static_cast<void *>(&fsub)) : static_cast<void *>(&f13)};
+   f12.bufferDeviceAddress = VK_TRUE;
+   f12.storageBuffer8BitAccess = VK_TRUE;
+   f12.shaderInt8 = VK_TRUE;
+@@ -277,6 +313,13 @@ Gpu::Gpu(bool verbose) {
+   dci.enabledExtensionCount = uint32_t(want.size());
+   dci.ppEnabledExtensionNames = want.data();
+   check(vkCreateDevice(phys_, &dci, nullptr, &device_), "vkCreateDevice");
++  // By name, not from the loader: an older vulkan-1.dll does not export them.
++  cmdBarrier2_ = reinterpret_cast<PFN_vkCmdPipelineBarrier2>(
++      vkGetDeviceProcAddr(device_, legacy12_ ? "vkCmdPipelineBarrier2KHR" : "vkCmdPipelineBarrier2"));
++  cmdTimestamp2_ = reinterpret_cast<PFN_vkCmdWriteTimestamp2>(
++      vkGetDeviceProcAddr(device_, legacy12_ ? "vkCmdWriteTimestamp2KHR" : "vkCmdWriteTimestamp2"));
++  if (!legacy12_ && (!cmdBarrier2_ || !cmdTimestamp2_))
++    throw Error("the driver does not provide synchronization2 commands");
+   vkGetDeviceQueue(device_, family_, 0, &queue_);
+   if (canExport_)
+     getMemoryFd_ = reinterpret_cast<PFN_vkGetMemoryFdKHR>(vkGetDeviceProcAddr(device_, "vkGetMemoryFdKHR"));
+@@ -768,6 +811,17 @@ void Gpu::dma_copy(const Buffer &src, std::size_t so, const Buffer &dst, std::si
+   vkCmdCopyBuffer(dmaCmd_, src.buffer, dst.buffer, 1, &c);
+ }
+ 
++// The barriers here use only stages and accesses whose bits are the same in
++// both forms, so without synchronization2 they go out as plain barriers.
++void Gpu::barrier2(VkCommandBuffer cmd, const VkDependencyInfo &di) {
++  if (cmdBarrier2_)
++    return cmdBarrier2_(cmd, &di);
++  const VkMemoryBarrier2 &m = di.pMemoryBarriers[0];
++  VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VkAccessFlags(m.srcAccessMask), VkAccessFlags(m.dstAccessMask)};
++  vkCmdPipelineBarrier(cmd, VkPipelineStageFlags(m.srcStageMask), VkPipelineStageFlags(m.dstStageMask), 0, 1, &mb, 0,
++                       nullptr, 0, nullptr);
++}
++
+ void Gpu::dma_barrier() {
+   VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+   mb.srcStageMask = mb.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+@@ -776,7 +830,7 @@ void Gpu::dma_barrier() {
+   VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+   di.memoryBarrierCount = 1;
+   di.pMemoryBarriers = &mb;
+-  vkCmdPipelineBarrier2(dmaCmd_, &di);
++  barrier2(dmaCmd_, di);
+ }
+ 
+ void Gpu::dma_submit(bool independent) {
+@@ -822,6 +876,7 @@ void Gpu::attach_dma_wait(VkSubmitInfo &si, DmaWait &w) {
+ }
+ 
+ void Gpu::submit_aux() {
++  end_barrier(cmd_);
+   check(vkEndCommandBuffer(cmd_), "vkEndCommandBuffer");
+   recording_ = false;
+   VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+@@ -843,6 +898,7 @@ void Gpu::submit_continue() {
+     throw Error("submit_continue() while not recording");
+   if (ringNext_ >= cmdRing_.size())
+     return;
++  end_barrier(cmd_);
+   check(vkEndCommandBuffer(cmd_), "vkEndCommandBuffer");
+   VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+   si.commandBufferCount = 1;
+@@ -880,7 +936,24 @@ static bool submit_log() {
+ static unsigned long long g_submitNo = 0;
+ static std::chrono::steady_clock::time_point g_submitAt;
+ 
++// On a Vulkan 1.2 driver every command buffer ends with a full barrier. This was
++// added while hunting wrong results; the subgroup size turned out to be the main
++// cause, and whether this is needed was not isolated. ENGINE_END_BARRIER=0/1 overrides.
++void Gpu::end_barrier(VkCommandBuffer cmd) {
++  static const int env = [] {
++    const char *e = std::getenv("ENGINE_END_BARRIER");
++    return (e && e[0]) ? int(e[0] != '0') : -1;
++  }();
++  if (env == 0 || (env < 0 && !legacy12_))
++    return;
++  VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_MEMORY_WRITE_BIT,
++                     VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT};
++  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
++                       0, 1, &mb, 0, nullptr, 0, nullptr);
++}
++
+ void Gpu::submit() {
++  end_barrier(cmd_);
+   check(vkEndCommandBuffer(cmd_), "vkEndCommandBuffer");
+   recording_ = false;
+   VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+@@ -943,7 +1016,7 @@ void Gpu::barrier() {
+   VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+   di.memoryBarrierCount = 1;
+   di.pMemoryBarriers = &mb;
+-  vkCmdPipelineBarrier2(cmd_, &di);
++  barrier2(cmd_, di);
+ }
+ 
+ void Gpu::wait_event(VkEvent e) {
+@@ -963,7 +1036,7 @@ void Gpu::host_barrier() {
+   VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+   di.memoryBarrierCount = 1;
+   di.pMemoryBarriers = &mb;
+-  vkCmdPipelineBarrier2(cmd_, &di);
++  barrier2(cmd_, di);
+ }
+ 
+ void Gpu::copy(const Buffer &src, std::size_t so, const Buffer &dst, std::size_t dof, std::size_t n) {
+@@ -1041,8 +1114,11 @@ void Gpu::fill_zero_slices(const Buffer &dst, uint32_t nSlices, uint64_t sliceSt
+   submit_wait();
+ }
+ 
+-Pipeline Gpu::pipeline(const std::filesystem::path &spv, uint32_t pushBytes,
++Pipeline Gpu::pipeline(const std::filesystem::path &spvIn, uint32_t pushBytes,
+                        std::vector<uint32_t> specialization) {
++  std::filesystem::path spv = spvIn;
++  if (legacy12_ && spv.parent_path().filename() == "spv")
++    spv = spv.parent_path().parent_path() / (std::getenv("ENGINE_SPV12_DIR") ? std::getenv("ENGINE_SPV12_DIR") : dotExt_ ? "spv12" : "spv12nd") / spv.filename();
+   std::ifstream in(spv, std::ios::binary);
+   if (!in)
+     throw Error("cannot open shader " + spv.string());
+@@ -1098,6 +1174,13 @@ Pipeline Gpu::pipeline(const std::filesystem::path &spv, uint32_t pushBytes,
+   }
+   cpi.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, &sub};
+   cpi.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
++  if (legacy12_) {
++    // AMD's Boot Camp 21.30 driver ignores a required subgroup size (its
++    // requiredSubgroupSizeStages is 0) and runs 64 lanes. With "varying"
++    // allowed it runs 32, whole subgroups in order (measured, local sizes 32 to 256).
++    cpi.stage.pNext = nullptr;
++    cpi.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT;
++  }
+   cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+   cpi.stage.module = module;
+   cpi.stage.pName = "main";
+@@ -1221,7 +1304,10 @@ void Gpu::dispatch_indirect(const Pipeline &p, const void *push, const Buffer &b
+ }
+ 
+ void Gpu::write_ts(uint32_t index) {
+-  vkCmdWriteTimestamp2(cmd_, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, timestamps_, index);
++  if (cmdTimestamp2_)
++    cmdTimestamp2_(cmd_, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, timestamps_, index);
++  else
++    vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps_, index);
+ }
+ 
+ std::vector<double> Gpu::read_ts(uint32_t count) {
+diff --git a/src/vk.hpp b/src/vk.hpp
+index 5b83461..bf895bb 100644
+--- a/src/vk.hpp
++++ b/src/vk.hpp
+@@ -144,6 +144,12 @@ public:
+   // some 20 us, true if there was one); see set_spin. Empty: nothing.
+   void set_spin_work(std::function<bool()> f) { spinWork_ = std::move(f); }
+   // For benchmarks that record what this class has no call for.
++  void end_barrier(VkCommandBuffer cmd);
++  void barrier2(VkCommandBuffer cmd, const VkDependencyInfo &di);
++  bool sync2Ext_ = true, dotExt_ = true;
++  bool legacy12_ = false; // a Vulkan 1.2 driver: extensions in place of 1.3
++  PFN_vkCmdPipelineBarrier2 cmdBarrier2_ = nullptr;
++  PFN_vkCmdWriteTimestamp2 cmdTimestamp2_ = nullptr;
+   VkDevice device_handle() const { return device_; }
+   VkCommandBuffer command_buffer() const { return cmd_; }
+   void host_barrier(); // make shader/transfer writes visible to host reads
